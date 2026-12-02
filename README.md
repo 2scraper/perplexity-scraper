@@ -32,55 +32,7 @@ and Discover articles (`/discover/{topic}/...`).
   browserless **Scraper API** mode, rotating proxies, and a run-to-run
   diff tool.
 
-## Quick start
-
-```bash
-git clone https://github.com/2scraper/perplexity-scraper.git
-cd perplexity-scraper
-python3 -m venv .venv && source .venv/bin/activate
-pip install -r requirements-playwright.txt
-playwright install chromium
-cp .env.example .env        # put PERPLEXITY_CDP_ENDPOINT here, never on the command line
-
-python3 playwright_scraper.py --discover top --max-results 20
-```
-
-Results land in `perplexity_results.json`, with
-`perplexity_results.json.meta.json` beside it.
-
-**Recommended setup:** a 2Captcha Scraping Browser API profile (US) in
-`PERPLEXITY_CDP_ENDPOINT`. Cloudflare kept every local browser tried on
-its challenge page; the Browser API gets through.
-`python3 env_config.py` shows what was picked up, without printing
-secrets.
-
-**No browser at all:** add `TWOCAPTCHA_KEY` and pass `--scraper-api`.
-Each article is then one 2Captcha Scraper API call routed through the
-same profile; nothing has to be installed beyond `requirements.txt`.
-
-## Examples
-
-```bash
-# the Discover feed, 40 articles, as CSV
-python3 playwright_scraper.py --discover top --max-results 40 --format csv --out discover.csv
-
-# one article: a classic Page or a Discover article
-python3 playwright_scraper.py --url "https://www.perplexity.ai/page/ai-generated-images-tools-prom-efxu3L04SpufSVPD532HQg"
-
-# a batch, one URL per line (lines starting with # are skipped)
-python3 playwright_scraper.py --urls-file articles.txt
-
-# the same with Puppeteer
-python3 puppeteer_scraper.py --discover top --max-results 20
-
-# without a browser: 2Captcha's Scraper API through the same profile
-python3 playwright_scraper.py --scraper-api --discover top --max-results 20
-
-# compare two runs
-python3 diff_runs.py monday.json tuesday.json
-```
-
-## Sample output
+## Example output
 
 A real row from a run on 2026-09-30 (`sample_output.json` has two;
 `sources_json` shortened here):
@@ -114,6 +66,107 @@ A real row from a run on 2026-09-30 (`sample_output.json` has two;
 }
 ```
 
+Full sample: [sample_output.json](sample_output.json) · 2 rows (a classic Page and a Discover article), collected 2026-09-30 over a US Scraping Browser API profile.
+
+## Requirements and access
+
+| | |
+|---|---|
+| Runtime | Python 3.9 or newer (the offline suite runs on 3.9 and 3.12 in CI); Playwright with its Chromium (primary) or pyppeteer; Selenium runs a local Chrome only — one engine per virtualenv |
+| Coverage | Public articles on perplexity.ai: classic Pages (`/page/...`) and Discover articles (`/discover/{topic}/...`) — title, author, summary, publish and update times, view/like/fork counts and every cited source. For an anonymous visitor only the `top` Discover topic has items. Live answers and anything behind a login are out of scope. See [Coverage and limitations](#coverage-and-limitations) |
+| Required for the documented scenario | **A 2Captcha Scraping Browser API profile (US)** in `PERPLEXITY_CDP_ENDPOINT`. Cloudflare kept every local browser tried on its challenge page (exit 3); the Scraping Browser API gets through |
+| Optional: 2Captcha Scraper API | `--scraper-api` with `TWOCAPTCHA_KEY`: no browser installed; every request is routed through the same profile. On 2026-10-01 a 10-article Discover run was complete in 71 s; on the Scraper API's own pool every request got Cloudflare's challenge, which is why the profile is required |
+| Optional: a proxy | `PERPLEXITY_PROXY` / `--proxy-file`, for a local browser |
+| Optional: fingerprint | `--fingerprint` applies a 2Captcha Fingerprint API user agent, for local browsers only |
+| Captcha solving | Over `--cdp-endpoint` the Scraping Browser solves Cloudflare's challenges itself (`--solve-captcha off` turns that off). There is no local solver, so a 2Captcha key does not help a local browser. No paid captcha solve was needed in the recorded runs |
+| Measured | 2026-09-30 and 2026-10-01 over a US Scraping Browser API profile: classic Pages, Discover articles, 25 of 25 on a Discover run. See [Verification](#verification) |
+
+## Quick start
+
+```bash
+git clone https://github.com/2scraper/perplexity-scraper.git
+cd perplexity-scraper
+python3 -m venv .venv && source .venv/bin/activate
+pip install -r requirements-playwright.txt
+playwright install chromium
+cp .env.example .env        # put PERPLEXITY_CDP_ENDPOINT here, never on the command line
+
+python3 playwright_scraper.py --discover top --max-results 20
+```
+
+It writes two files to the current directory (`--out` names the output,
+`--format csv` writes CSV instead of JSON):
+
+* `perplexity_results.json` — one row per article;
+* `perplexity_results.json.meta.json` — `status`, `stop_reason`, URL
+  counts, failed URLs with reasons, and whether `--max-results` capped the
+  run.
+
+If the run does not end with exit 0:
+
+* **exit 3, blocked or throttled** — Cloudflare's challenge never cleared,
+  or the article API kept refusing. A local browser ends here: use
+  `--cdp-endpoint`, and keep `--delay-between-pages` at 2 s or more.
+* **exit 4, empty** — the selection was confirmed empty, or every article
+  was not found. Only the `top` Discover topic has items for an anonymous
+  visitor.
+* **exit 5 or 6, not obtained or partial** — 5: nothing could be read (a
+  fetch, parse or remote-service failure; a second run started on the same
+  profile before the previous session is released can time out); 6: rows
+  were written but the run did not finish cleanly, and `stop_reason` says
+  why. See [Run results and exit codes](#run-results-and-exit-codes).
+
+**Recommended setup:** a 2Captcha Scraping Browser API profile (US) in
+`PERPLEXITY_CDP_ENDPOINT`. Cloudflare kept every local browser tried on
+its challenge page; the Browser API gets through.
+`python3 env_config.py` shows what was picked up, without printing
+secrets.
+
+**No browser at all:** add `TWOCAPTCHA_KEY` and pass `--scraper-api`.
+Each article is then one 2Captcha Scraper API call routed through the
+same profile; nothing has to be installed beyond `requirements.txt`.
+
+Setup, `.env` and exit codes for the whole family:
+[How to run the 2scraper scrapers](https://2captcha.com/h/how-to-run-2scraper-open-source-scrapers).
+
+## Coverage and limitations
+
+- **Local browsers are blocked by Cloudflare** in every test so far; the
+  run exits 3. Use `--cdp-endpoint`. Local captcha solving is disabled
+  (a bought token could not be delivered to the page), so a 2Captcha key
+  does not help a local run.
+- **Only the `top` Discover topic has items** for an anonymous visitor.
+  Other topics return an empty feed (exit 4).
+- **The API throttles bursts.** Keep `--delay-between-pages` at 2s or
+  more; a throttled run reports `blocked` or `rate_limited`.
+- **One Browser API connection per profile.** A second run started right
+  after the first can time out (exit 5) while the previous session is
+  released; wait a little and rerun.
+- **Published articles only.** Perplexity's live answers, accounts and
+  anything behind a login are out of scope.
+
+## Examples
+
+- [Perplexity scraper on 2scraper.com](https://2scraper.com/scrapers/perplexity-scraper/) — what it collects, requirements and related scrapers on one page.
+- [How to run the 2scraper scrapers: setup, proxies, exit codes and access modes](https://2captcha.com/h/how-to-run-2scraper-open-source-scrapers) — installation, `.env`, `.meta.json` for the whole family.
+<!-- guide link when published -->
+
+Commands for one article, a batch of URLs, Puppeteer, the Scraper API and
+comparing two runs are under [Usage](#usage).
+
+## Verification
+
+| Date, commit | Check | Conditions | Result |
+|---|---|---|---|
+| 2026-12-02, `1f86cbf` | Quick start install | a fresh virtualenv, Python 3.13, `requirements-playwright.txt` (Playwright 1.65.3) | installs; every flag in the Quick start command is in `--help` |
+| 2026-12-02, `1f86cbf` | Quick start, as written above | — | not re-run in this pass: the documented scenario needs a paid Scraping Browser API profile |
+| 2026-12-02, `1f86cbf` | Offline suite | `smoke_test.py`, `.github/ci_checks.py` and `tests/test_regressions.py`, core requirements only | passed |
+| 2026-12-02, `1f86cbf` | [Canary](https://github.com/2scraper/perplexity-scraper/actions/runs/46844998799), dispatched by hand | a GitHub runner over a US Scraping Browser API profile: `--discover top --max-results 5`, then one classic Page | **green**: the Discover run read 5 of 5 articles, `status: complete`, exit 0; the classic Page `complete`, exit 0; every API row passed the canary's checks |
+| 2026-09-30 and 2026-10-01 | Playwright, pyppeteer and the Scraper API, live | a US Scraping Browser API profile (Playwright, pyppeteer), the Scraper API through the same profile | classic Pages and Discover articles read, 25 of 25 on a Discover run, a dead URL reported as not found, no paid captcha solve; Scraper API: 10 articles complete in 71 s |
+| 2026-10-12 to 2026-11-30 | [Canary](https://github.com/2scraper/perplexity-scraper/actions/workflows/canary.yml), weekly | a GitHub runner with the `PERPLEXITY_CDP_ENDPOINT` secret: `--discover top --max-results 5`, then one fixed article | green to 2026-10-15; red on every run from 2026-10-15 to 2026-11-30 because the secret was not set, so those runs tested nothing. The secret was set on 2026-12-02 |
+
+## Output columns
+
 | Field | Meaning |
 |---|---|
 | `sku` | `perplexity-` + the article's 22-character id; stays the same when the slug changes |
@@ -125,6 +178,28 @@ A real row from a run on 2026-09-30 (`sample_output.json` has two;
 | `summary` | Discover articles only; `null` for a classic Page |
 | `read_time_minutes`, `published_at`, `updated_at` | as the site reports them |
 | `brand`, `price`, `currency`, `price_source` | always `null`: articles have none, the columns keep the shared row layout |
+
+## Usage
+
+```bash
+# the Discover feed, 40 articles, as CSV
+python3 playwright_scraper.py --discover top --max-results 40 --format csv --out discover.csv
+
+# one article: a classic Page or a Discover article
+python3 playwright_scraper.py --url "https://www.perplexity.ai/page/ai-generated-images-tools-prom-efxu3L04SpufSVPD532HQg"
+
+# a batch, one URL per line (lines starting with # are skipped)
+python3 playwright_scraper.py --urls-file articles.txt
+
+# the same with Puppeteer
+python3 puppeteer_scraper.py --discover top --max-results 20
+
+# without a browser: 2Captcha's Scraper API through the same profile
+python3 playwright_scraper.py --scraper-api --discover top --max-results 20
+
+# compare two runs
+python3 diff_runs.py monday.json tuesday.json
+```
 
 ## How an article is fetched
 
@@ -247,26 +322,10 @@ results, exit codes and when money is spent. Docker:
 `docker build -t perplexity-scraper .` gives an image with Playwright and
 Chromium.
 
-## Known limitations
-
-- **Local browsers are blocked by Cloudflare** in every test so far; the
-  run exits 3. Use `--cdp-endpoint`. Local captcha solving is disabled
-  (a bought token could not be delivered to the page), so a 2Captcha key
-  does not help a local run.
-- **Only the `top` Discover topic has items** for an anonymous visitor.
-  Other topics return an empty feed (exit 4).
-- **The API throttles bursts.** Keep `--delay-between-pages` at 2s or
-  more; a throttled run reports `blocked` or `rate_limited`.
-- **One Browser API connection per profile.** A second run started right
-  after the first can time out (exit 5) while the previous session is
-  released; wait a little and rerun.
-- **Published articles only.** Perplexity's live answers, accounts and
-  anything behind a login are out of scope.
-
 ## Development
 
 ```bash
-python3 smoke_test.py            # 60 offline checks, no network, no engine needed
+python3 smoke_test.py            # offline checks, no network, no engine needed
 python3 .github/ci_checks.py     # credential scan
 python3 -m unittest discover -s tests -p test_regressions.py  # failure and recovery scenarios
 ```
@@ -277,9 +336,65 @@ the checkout, builds the Docker image and launches Chromium in it, and
 runs each engine in its own virtualenv. `TESTING.md` describes live
 testing with real credentials; `CHANGELOG.md` has the history.
 
-## Guides
+## FAQ
 
-- [How to run the 2scraper scrapers: setup, proxies, exit codes and access modes](https://2captcha.com/h/how-to-run-2scraper-open-source-scrapers) — installation, `.env`, `.meta.json` for the whole family.
+### Does Perplexity have a public API?
+
+This repository does not use one. It reads the site's own article API
+(`/rest/article/`), called with `fetch()` from inside the article page in
+a Scraping Browser API session, and the Discover feed the same way; the
+page's HTML is never parsed, because its meta tags are the same on every
+page.
+
+### Is there a Perplexity scraper API?
+
+No hosted API: this is a command-line tool you run yourself, and one command
+writes the rows to JSON or CSV with a `.meta.json` file beside them that
+records whether the run completed. To run it on a schedule, put the
+[Quick start](#quick-start) command in cron or a CI job.
+
+### Is it legal to scrape perplexity.ai?
+
+This is not legal advice. Scraping public pages is permitted in many
+jurisdictions, but perplexity.ai's terms of service, copyright in the
+articles and data-protection law differ between countries. The tool reads
+only published articles, skips any URL whose path `robots.txt` disallows,
+and does not log in. Keep `--delay-between-pages` at 2 s or more and do not
+collect personal data without a lawful basis.
+
+### Why does Perplexity block headless browsers or datacenter IPs?
+
+Cloudflare kept every local browser tried on its challenge page, and on
+2026-10-01 every request from the Scraper API's own pool got the same
+challenge. Through a US Scraping Browser API profile the challenge clears
+and the article API answers; the API itself also throttles bursts (at a
+0.5 s delay it refused after 13 articles). A run that stays on the
+challenge exits 3, blocked, never as an empty result.
+
+### How do I run the Perplexity scraper on a server?
+
+As in the [Quick start](#quick-start), with `PERPLEXITY_CDP_ENDPOINT` in
+`.env`: the browser runs remotely, so the server needs no display. With `--scraper-api` and `TWOCAPTCHA_KEY`
+no browser is installed at all. A profile serves one session at a time, so
+do not start two runs on it at once. Branch on the exit code and on
+`status` in the `.meta.json`.
+
+### What fields does the scraper return?
+
+24 columns per article, in the same order in JSON and CSV: `sku`,
+`category` (the Discover topic), `title`, `author`, `summary`,
+`published_at`, `updated_at`, `read_time_minutes`, `view_count`,
+`like_count`, `fork_count`, `sources_json` (every cited source),
+`source_count`, `section_count`, `word_count`, `product_url`, `slug` and
+`image_url`, plus the family's shared columns. See
+[Output columns](#output-columns).
+
+### How often does it break when perplexity.ai changes?
+
+A canary reads five Discover articles and one classic Page over a Scraping
+Browser API profile every week. It was green to 2026-10-15, could not run
+from then to 2026-11-30 because its secret was not set (so those red runs
+tested nothing about the site), and was green again on 2026-12-02. Fixes are recorded in [CHANGELOG.md](CHANGELOG.md).
 
 ## Related scrapers
 
