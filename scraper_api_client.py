@@ -321,7 +321,9 @@ class TwoCaptchaClient:
         key = self._require_key()
         params = {"key": key, "format": "chromium"}
         if tags:
-            params["tags"] = tags
+            # The API takes one `tags[]` per tag; `tags=Windows,Chrome` is a
+            # 400 (ERROR_FINGERPRINT_BAD_REQUEST), measured 2026-12-20.
+            params["tags[]"] = [t.strip() for t in tags.split(",") if t.strip()]
         if country:
             params["country"] = country
         try:

@@ -67,6 +67,7 @@ class ScraperApiEngine:
 
     name = ENGINE_NAME
     readiness_s = 0.0
+    can_dump_html = False  # no page is opened, so "re-run with --dump-html" would be bad advice
 
     def __init__(self, client: TwoCaptchaClient, cdp_url: str):
         self.client, self.cdp_url = client, cdp_url

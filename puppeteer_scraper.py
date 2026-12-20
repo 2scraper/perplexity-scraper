@@ -81,7 +81,17 @@ async (u, timeoutMs) => {
 
 log = logging.getLogger("puppeteer_scraper")
 
-_CHROMIUM_EXECUTABLE = os.environ.get("PYPPETEER_EXECUTABLE_PATH") or os.environ.get("PUPPETEER_EXECUTABLE_PATH")
+# pyppeteer's own bundled Chromium (r588429, 2018) no longer starts on
+# current macOS ("Browser closed unexpectedly", 3/3 on 2026-12-20), so an
+# installed Google Chrome is used when no path is given.
+_SYSTEM_CHROME_PATHS = (
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "/usr/bin/google-chrome", "/usr/bin/google-chrome-stable", "/usr/bin/chromium", "/usr/bin/chromium-browser",
+    r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+    r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+)
+_CHROMIUM_EXECUTABLE = (os.environ.get("PYPPETEER_EXECUTABLE_PATH") or os.environ.get("PUPPETEER_EXECUTABLE_PATH")
+                        or next((p for p in _SYSTEM_CHROME_PATHS if os.path.isfile(p)), None))
 
 
 def _positive_int(value: str) -> int:
@@ -148,7 +158,13 @@ async def _launch(*, headless: bool, proxy: Optional[Proxy], cdp_endpoint: Optio
     kwargs = dict(headless=headless, args=args)
     if _CHROMIUM_EXECUTABLE:
         kwargs["executablePath"] = _CHROMIUM_EXECUTABLE
-    return await pyppeteer_launch(**kwargs)
+    try:
+        return await pyppeteer_launch(**kwargs)
+    except Exception as exc:  # noqa: BLE001 — name the fix, not just pyppeteer's symptom
+        raise RuntimeError(
+            f"could not start the local browser ({_CHROMIUM_EXECUTABLE or 'pyppeteer bundled Chromium'}): "
+            f"{redact_credentials(str(exc)).strip() or type(exc).__name__}. Install Google Chrome or set "
+            f"PYPPETEER_EXECUTABLE_PATH to a Chrome/Chromium binary.") from None
 
 
 async def _authenticate_if_needed(page, proxy: Optional[Proxy]) -> None:
@@ -359,7 +375,8 @@ def main() -> int:
         # process that already ran and closed a loop (seen live).
         return asyncio.run(run(args))
     except KeyboardInterrupt:
-        return EXIT_CRASH
+        # Ctrl+C is not a crash: keep what was already read (partial, exit 6).
+        return page_flow.finish_interrupted(args)
 
 
 if __name__ == "__main__":

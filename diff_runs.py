@@ -58,7 +58,7 @@ if _unknown:  # pragma: no cover - a guard against a renamed column
 def _load_meta(run_path: str) -> dict:
     meta_path = Path(f"{run_path}.meta.json")
     if not meta_path.exists():
-        raise SystemExit(f"error: no sidecar found at {meta_path} — was this run produced by finish_run()?")
+        raise DiffRefused(f"error: no sidecar found at {meta_path} — was this run produced by finish_run()?")
     return json.loads(meta_path.read_text(encoding="utf-8"))
 
 
@@ -70,7 +70,7 @@ def _load_rows(run_path: str) -> List[dict]:
         import csv
         with path.open(newline="", encoding="utf-8") as f:
             return list(csv.DictReader(f))
-    raise SystemExit(f"error: unsupported run file extension: {path.suffix}")
+    raise DiffRefused(f"error: unsupported run file extension: {path.suffix}")
 
 
 def _index_by_sku(rows: List[dict]) -> Dict[str, dict]:
@@ -80,6 +80,21 @@ def _index_by_sku(rows: List[dict]) -> Dict[str, dict]:
         if sku:
             out[sku] = row
     return out
+
+
+EXIT_REFUSED = 2  # not compared at all — distinct from --fail-on-change's 1 ("content changed")
+
+
+class DiffRefused(SystemExit):
+    """The two runs cannot be compared. Still a SystemExit (code 2) for
+    callers that let it propagate; main() prints the reason."""
+
+    def __init__(self, message: str):
+        super().__init__(EXIT_REFUSED)
+        self.message = message
+
+    def __str__(self) -> str:
+        return self.message
 
 
 def normalize_scope(url: str) -> str:
@@ -93,7 +108,7 @@ def diff(old_path: str, new_path: str, *, allow_different_scope: bool = False) -
     old_meta, new_meta = _load_meta(old_path), _load_meta(new_path)
     for label, meta in (("old", old_meta), ("new", new_meta)):
         if meta.get("status") != "complete":
-            raise SystemExit(
+            raise DiffRefused(
                 f"error: refusing to diff — {label} run status is "
                 f"{meta.get('status')!r}, not 'complete'. A partial run's "
                 f"un-fetched pages would read as delisted products."
@@ -101,19 +116,19 @@ def diff(old_path: str, new_path: str, *, allow_different_scope: bool = False) -
     for label, path, meta in (("old", old_path, old_meta), ("new", new_path, new_meta)):
         expected = meta.get("output_sha256")
         if expected and hashlib.sha256(Path(path).read_bytes()).hexdigest() != expected:
-            raise SystemExit(f"error: {label} run's sidecar does not describe {path} (output_sha256 mismatch).")
+            raise DiffRefused(f"error: {label} run's sidecar does not describe {path} (output_sha256 mismatch).")
     if not allow_different_scope and normalize_scope(old_meta.get("url", "")) != normalize_scope(new_meta.get("url", "")):
-        raise SystemExit(
+        raise DiffRefused(
             f"error: refusing to diff runs of different selections: {old_meta.get('url')!r} vs "
             f"{new_meta.get('url')!r}. Pass --allow-different-scope to compare them anyway."
         )
     if not allow_different_scope and (old_meta.get("sort") or None) != (new_meta.get("sort") or None):
-        raise SystemExit(
+        raise DiffRefused(
             f"error: refusing to diff runs with different --sort ({old_meta.get('sort')!r} vs "
             f"{new_meta.get('sort')!r}) — a capped top-N under another ordering is another selection."
         )
     if not allow_different_scope and old_meta.get("selection") != new_meta.get("selection"):
-        raise SystemExit("error: refusing to diff different input selections (or legacy metadata without selection).")
+        raise DiffRefused("error: refusing to diff different input selections (or legacy metadata without selection).")
     capped = bool(old_meta.get("capped") or new_meta.get("capped"))
 
     old_rows, new_rows = _index_by_sku(_load_rows(old_path)), _index_by_sku(_load_rows(new_path))
@@ -161,7 +176,11 @@ def main() -> int:
                     help="Compare runs whose selections (URL list, Discover topic, limit) differ")
     args = p.parse_args()
 
-    result = diff(args.old_run, args.new_run, allow_different_scope=args.allow_different_scope)
+    try:
+        result = diff(args.old_run, args.new_run, allow_different_scope=args.allow_different_scope)
+    except DiffRefused as exc:
+        print(exc.message, file=sys.stderr)
+        return EXIT_REFUSED
 
     if args.json:
         print(json.dumps(result, ensure_ascii=False, indent=2))

@@ -80,7 +80,7 @@ class DiscoveryResult:
 
 def decide(
     *, url: str, http_status: Optional[int], html: str, api_status: int,
-    article_json: Any, api_error: Optional[str],
+    article_json: Any, api_error: Optional[str], dump_hint: bool = True,
 ) -> Outcome:
     warnings: List[str] = []
     if api_status in NOT_FOUND_API_STATUSES:
@@ -102,7 +102,8 @@ def decide(
         warnings.append(f"{url}: {detail} — blocked, not empty.")
         return Outcome(None, True, False, "none", warnings, rate_limited=api_status == 429 or http_status == 429)
 
-    warnings.append(f"{url}: {detail} — no article read. Re-run with --dump-html to inspect the captured page.")
+    hint = " Re-run with --dump-html to inspect the captured page." if dump_hint else ""
+    warnings.append(f"{url}: {detail} — no article read.{hint}")
     return Outcome(None, False, False, "none", warnings,
                    failure="parse_error" if api_status == 200 and not api_error else "fetch_error")
 
@@ -178,10 +179,22 @@ def nonnegative_float(value: str) -> float:
     return fvalue
 
 
+def article_key(url: str) -> str:
+    """What makes two article URLs the same article: the 22-character id
+    (it survives a slug change, see Product.sku), else the ref itself (a
+    uuid ref, or a slug without a recognisable id)."""
+    _topic, ref = pp.article_ref(url)
+    _slug, ident = pp.split_slug_id(ref) if ref else (None, None)
+    return ident or ref or url
+
+
 def resolve_urls(args) -> tuple:
     """(urls, skipped). `--url` wins over `--urls-file`. A robots.txt-
     disallowed path or a non-article URL is logged and skipped, never
-    fetched."""
+    fetched; so is a repeat of an article already in the list (same id,
+    even under another slug) — every fetch costs profile traffic.
+    `skipped` is a list of {"url", "reason"}; it also lands in the run's
+    sidecar (`skipped_urls`), so a caller sees why a line gave no row."""
     if args.url:
         candidates = [args.url]
     elif args.urls_file:
@@ -191,18 +204,25 @@ def resolve_urls(args) -> tuple:
             raise ValueError(f"could not read --urls-file {args.urls_file!r}: {exc}")
         candidates = [line.strip() for line in lines if line.strip() and not line.strip().startswith("#")]
     else:
-        return [], 0
-    urls, skipped = [], 0
+        return [], []
+    urls, skipped, seen = [], [], {}
     for url in candidates:
         if pp.is_disallowed_path(url):
             _log.warning("Skipping %s — its path is disallowed by perplexity.ai's robots.txt; this tool never requests a disallowed path.", url)
-            skipped += 1
+            skipped.append({"url": url, "reason": "robots_disallowed"})
             continue
         if not pp.is_page_url(url):
             _log.warning("Skipping %s — not a perplexity.ai article URL (/page/... or /discover/{topic}/...).", url)
-            skipped += 1
+            skipped.append({"url": url, "reason": "not_an_article"})
             continue
+        key = article_key(url)
+        if key in seen:
+            _log.warning("Skipping %s — the same article as %s, already in the list.", url, seen[key])
+            skipped.append({"url": url, "reason": "duplicate"})
+            continue
+        seen[key] = url
         urls.append(url)
+    args._skipped_urls = skipped
     return urls, skipped
 
 
@@ -281,7 +301,8 @@ async def fetch_article(engine: Engine, args, url: str, index: int, proxy_pool, 
                 await engine.sleep(delay)
                 api_status, article_json, api_error = await session.fetch_json(pp.article_api_url(ref))
         outcome = decide(url=url, http_status=status, html=html, api_status=api_status,
-                         article_json=article_json, api_error=api_error)
+                         article_json=article_json, api_error=api_error,
+                         dump_hint=getattr(engine, "can_dump_html", True))
         for message in outcome.warnings:
             _log.warning("%s", message)
         if proxy_pool is not None and proxy is not None:
@@ -290,7 +311,11 @@ async def fetch_article(engine: Engine, args, url: str, index: int, proxy_pool, 
             elif not outcome.blocked:
                 proxy_pool.report_success(proxy)
         if args.dump_html:
-            _Path(_dump_path(args.out, index)).write_text(html, encoding="utf-8")
+            dump = _dump_path(args.out, index)
+            try:
+                _Path(dump).write_text(html, encoding="utf-8")
+            except OSError as exc:
+                _log.warning("Could not save --dump-html file %s (the article itself is kept): %s", dump, exc)
         if getattr(engine, "last_remote_error", False) and outcome.product is None:
             outcome.failure = "remote_api_error"
         return outcome
@@ -378,9 +403,10 @@ async def run(engine: Engine, args, *, urls: List[str], discover_topic: Optional
         urls = discovery.urls
         if discovery.failure:
             _log.warning("Discover incomplete at offset %s: %s", discovery.offset, discovery.failure)
-    products: List[Product] = []
-    failed_pages: List[int] = []
-    failures = []
+    progress = args._progress = Progress(engine_name=engine.name, urls=urls, discover_topic=discover_topic,
+                                         discovery=discovery, started_at=started_at)
+    products, failed_pages, failures, not_found = (progress.products, progress.failed_pages,
+                                                   progress.failures, progress.not_found)
     any_blocked = bool(discovery and discovery.blocked)
     rate_limited = bool(discovery and discovery.rate_limited)
     remote_api_error = bool(discovery and discovery.failure == "remote_api_error")
@@ -396,6 +422,9 @@ async def run(engine: Engine, args, *, urls: List[str], discover_topic: Optional
             failures.append({"url": url, "reason": outcome.failure or ("rate_limited" if outcome.rate_limited else "blocked")})
         else:
             completed += 1
+            progress.completed = completed
+        if outcome.not_found:
+            not_found.append(url)
         if outcome.product is not None:
             products.append(outcome.product)
         if getattr(engine, "fatal", None):
@@ -405,21 +434,65 @@ async def run(engine: Engine, args, *, urls: List[str], discover_topic: Optional
             break
         if i < len(batch):
             await engine.sleep(args.delay_between_pages)
+    args._progress = None  # the run finished on its own; nothing for an interrupt to save
     return finish(args, products=products, blocked=any_blocked, remote_api_error=remote_api_error,
                   engine_name=engine.name, urls=urls, discover_topic=discover_topic, started_at=started_at,
                   pages_completed=completed, failed_pages=failed_pages, failures=failures,
-                  discovery=discovery, rate_limited=rate_limited)
+                  discovery=discovery, rate_limited=rate_limited, not_found=not_found)
+
+
+@dataclass
+class Progress:
+    """What a run has gathered so far, kept where `main()` can reach it
+    when Ctrl+C lands mid-run (see `finish_interrupted`)."""
+    engine_name: str
+    urls: List[str]
+    discover_topic: Optional[str]
+    discovery: Optional[DiscoveryResult]
+    started_at: float
+    products: List[Product] = field(default_factory=list)
+    failed_pages: List[int] = field(default_factory=list)
+    failures: List[dict] = field(default_factory=list)
+    not_found: List[str] = field(default_factory=list)
+    completed: int = 0
+
+
+EXIT_INTERRUPTED = 130  # 128 + SIGINT, the shell's own convention
+
+
+def finish_interrupted(args) -> int:
+    """Ctrl+C mid-run: keep what was already read as a `partial` run
+    (exit 6, stop_reason "interrupted") instead of dropping it. Nothing read
+    yet → nothing written, exit 130. Never reported as a crash."""
+    progress = getattr(args, "_progress", None)
+    if progress is None or not progress.products:
+        _log.warning("Interrupted (Ctrl+C) — nothing had been read yet, nothing saved.")
+        return EXIT_INTERRUPTED
+    _log.warning("Interrupted (Ctrl+C) — saving the %d article(s) already read as a partial run.", len(progress.products))
+    return finish(args, products=progress.products, blocked=False, remote_api_error=False,
+                  engine_name=progress.engine_name, urls=progress.urls, discover_topic=progress.discover_topic,
+                  started_at=progress.started_at, pages_completed=progress.completed,
+                  failed_pages=progress.failed_pages, failures=progress.failures, discovery=progress.discovery,
+                  not_found=progress.not_found, interrupted=True)
 
 
 def finish(args, *, products: List[Product], blocked: bool, remote_api_error: bool, engine_name: str,
            urls: List[str], discover_topic: Optional[str], started_at: float, pages_completed: int,
-           failed_pages: List[int], failures=None, discovery=None, rate_limited=False) -> int:
+           failed_pages: List[int], failures=None, discovery=None, rate_limited=False,
+           not_found=None, interrupted=False) -> int:
+    from output_writer import merge_pages
     budget = getattr(args, "_solve_budget", None)
+    unique = merge_pages([products])  # one row per sku, whichever URLs led to it
+    if len(unique) < len(products):
+        _log.warning("%d duplicate row(s) dropped: the same article (same id) came from more than one URL.",
+                     len(products) - len(unique))
+    products = unique
     label = f"{pp.DISCOVER_URL} (topic={discover_topic})" if discover_topic else (urls[0] if urls else "")
     selection = ({"mode": "discover", "topic": discover_topic, "max_results": args.max_results}
                  if discover_topic else {"mode": "urls", "urls": urls, "max_results": args.max_results})
     extra = {"solves_spent": budget.spent if budget is not None else 0, "discover_topic": discover_topic,
-             "selection": selection, "failed_urls": failures or []}
+             "selection": selection, "failed_urls": failures or [],
+             "skipped_urls": getattr(args, "_skipped_urls", None) or [], "not_found_urls": not_found or []}
     if discovery is not None:
         extra["discovery"] = {"complete": discovery.failure is None, "stop_reason": discovery.failure,
                               "offset": discovery.offset, "urls_collected": len(discovery.urls)}
@@ -429,7 +502,7 @@ def finish(args, *, products: List[Product], blocked: bool, remote_api_error: bo
         failed_pages=failed_pages or None, blocked=blocked, remote_api_error=remote_api_error,
         allow_empty=args.allow_empty, started_at=started_at, price_confirmed_pct=None,
         max_results=args.max_results, rate_limited=rate_limited,
-        incomplete_reason=(discovery.failure if discovery and discovery.failure else
+        incomplete_reason=("interrupted" if interrupted else discovery.failure if discovery and discovery.failure else
                            next((f["reason"] for f in (failures or []) if f["reason"] == "parse_error"), None)),
         capped=discovery.capped if discovery else len(urls) > args.max_results,
         extra_meta=extra,
@@ -443,11 +516,33 @@ def validate_common(args, *, urls, skipped, print_err) -> Optional[int]:
     discover_topic = None if urls or args.url or args.urls_file else args.discover
     if not urls and not discover_topic:
         if skipped:
-            print_err(f"Error: none of the URLs given is a fetchable article ({skipped} skipped) — nothing left to fetch")
+            print_err(f"Error: none of the URLs given is a fetchable article ({len(skipped)} skipped) — nothing left to fetch")
         else:
             print_err("Error: provide --url, --urls-file or --discover")
         return EXIT_BAD_USAGE
     if args.format not in ("json", "csv"):
         print_err(f"Error: unsupported --format {args.format!r}")
         return EXIT_BAD_USAGE
+    problem = out_path_problem(args.out) if args.out else None
+    if problem:
+        print_err(f"Error: --out {args.out!r}: {problem}")
+        return EXIT_BAD_USAGE
+    return None
+
+
+def out_path_problem(out: str) -> Optional[str]:
+    """Why `out` cannot be written, checked BEFORE the run: the rows are
+    only written at the end, so a bad path found then throws away every
+    article already fetched (and the profile traffic spent on them)."""
+    import os
+    path = _Path(out)
+    if path.is_dir():
+        return "is a directory, not a file"
+    parent = path.parent if str(path.parent) else _Path(".")
+    if not parent.is_dir():
+        return f"folder {str(parent)!r} does not exist"
+    if not os.access(parent, os.W_OK | os.X_OK):
+        return f"folder {str(parent)!r} is not writable"
+    if path.exists() and not os.access(path, os.W_OK):
+        return "file exists and is not writable"
     return None

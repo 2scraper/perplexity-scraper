@@ -242,21 +242,26 @@ minutes, then worked again.
 ## Run results and exit codes
 
 Every run writes `<out>` and `<out>.meta.json` (status, `stop_reason`,
-URL counts, failed URLs with reasons, full input selection, discovery
+URL counts, failed URLs with reasons, skipped URLs with reasons
+(`not_an_article`, `robots_disallowed`, `duplicate`), not-found URLs,
+full input selection, discovery
 completeness, article count, whether
 `--max-results` capped it, solves spent, and a hash of the output file).
 A run that collects nothing writes neither, so it never replaces your
-previous good file.
+previous good file. The same article listed twice (same URL, or the same
+id under another slug) is fetched once. A bad `--out` (missing folder, a
+directory) is refused with exit 2 before anything is fetched.
 
 | Exit | Meaning |
 |---|---|
 | `0` | complete |
-| `6` | partial: rows were written, but the run did not finish cleanly — `stop_reason` says why (`blocked`, `rate_limited`, `remote_api_error`, `failed_pages`, `rejected_rows`, `parse_error`, `fetch_error`, `pagination_stalled`) |
+| `6` | partial: rows were written, but the run did not finish cleanly — `stop_reason` says why (`blocked`, `rate_limited`, `remote_api_error`, `failed_pages`, `rejected_rows`, `parse_error`, `fetch_error`, `pagination_stalled`, `interrupted`) |
 | `3` | blocked or throttled, no rows |
 | `4` | confirmed empty selection or only not-found articles |
 | `5` | nothing could be read due to fetch, parse, or remote-service failure; no rows |
 | `2` | bad usage, including input where every URL was skipped |
 | `1` | crash (a bug; please report it) |
+| `130` | stopped with Ctrl+C before any article was read; nothing written (after that, Ctrl+C saves what was read as exit `6`, `stop_reason: interrupted`) |
 
 ## Comparing runs
 
@@ -265,7 +270,8 @@ articles added and removed, articles whose content changed (`changed`:
 title, author, summary, dates, section/word/source counts) and articles
 whose view/like/fork counters moved (`counters_changed`).
 `--fail-on-change` exits 1 on a content change only; counters move on
-almost every run and never fail it. It refuses comparisons that would mislead:
+almost every run and never fail it. A refused comparison exits 2, so a
+script can tell "not compared" from "changed". It refuses comparisons that would mislead:
 two runs of different selections (including the full URL list and limit),
 or a `.meta.json` that does not match
 its file. When a run was capped by `--max-results`, an article missing
@@ -291,7 +297,7 @@ the command line.
 | `--solve-captcha` | when-blocked | `off` disables the Browser API's own captcha auto-solve; there is no local solver |
 | `--max-solves` / `--min-score` | 8 / 0.3 | kept for the local solver, which is disabled; they change nothing today and do not cap the Browser API's own charges |
 | `--retries` / `--retry-delay` | 2 / 3s | navigation retries per article |
-| `--fingerprint` / `--fp-tags` / `--fp-country` | off | apply a 2Captcha Fingerprint API user agent (local browsers only) |
+| `--fingerprint` / `--fp-tags` / `--fp-country` | off | apply a 2Captcha Fingerprint API user agent (local browsers only); `--fp-tags Windows,Chrome` takes comma-separated tags, all of which must match |
 | `--dump-html` | off | save each page's HTML next to the output, for debugging |
 | `--allow-empty` | off | write an output file even when nothing was found |
 | `--headless` / `--headful` | headless | show the browser window |
@@ -306,7 +312,9 @@ full list.
   with the Scraping Browser API or a local Chromium.
 - **Puppeteer** (`puppeteer_scraper.py`, via pyppeteer) supports the same
   two modes and was verified live the same way. pyppeteer itself is no
-  longer maintained.
+  longer maintained, and its bundled Chromium no longer starts on current
+  macOS: locally it uses an installed Google Chrome, or the binary in
+  `PYPPETEER_EXECUTABLE_PATH`.
 - **Selenium** (`selenium_scraper.py`) runs a local Chrome only.
   chromedriver cannot authenticate a Scraping Browser endpoint (the run
   exits 2 before fetching; use `--scraper-api` instead), and its
