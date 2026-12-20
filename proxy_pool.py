@@ -50,6 +50,21 @@ class ProxyParseError(ValueError):
     pass
 
 
+def _mask_proxy_line(line: str) -> str:
+    """A proxy line that failed to parse, safe to print: a malformed line
+    still carries its login and password. Everything before the last `@`
+    is masked (scheme kept); without `@`, only the first two `:` fields
+    (host and port) are shown."""
+    if "@" in line:
+        head, _, tail = line.rpartition("@")
+        scheme = head.split("://", 1)[0] + "://" if "://" in head else ""
+        return f"{scheme}***:***@{tail}"
+    parts = line.split(":")
+    if len(parts) > 2:
+        return ":".join(parts[:2] + ["***"] * (len(parts) - 2))
+    return line
+
+
 @dataclass(frozen=True)
 class Proxy:
     host: str
@@ -99,7 +114,8 @@ def parse_proxy_line(line: str) -> Proxy:
         raise ProxyParseError(f"blank/comment line: {line!r}")
     m = _LINE_RE.match(line)
     if not m:
-        raise ProxyParseError(f"unrecognised proxy format: {line!r}")
+        raise ProxyParseError(f"unrecognised proxy format: {_mask_proxy_line(line)!r} "
+                              f"(expected host:port, host:port:login:password or [scheme://]login:password@host:port)")
     g = m.groupdict()
     login = g["login"] or g["login2"]
     password = g["password"] if g["login"] else g["password2"]
@@ -203,6 +219,8 @@ def is_proxy_dead_error(message: str) -> bool:
 # Live-reproduced (2026-09-14): a bad connect_over_cdp call put the fake
 # login AND password into the exception's "Call log" four times over.
 _URL_CREDENTIAL_RE = re.compile(r"(?P<scheme>\w+://)[^\s/@]+@")
+_BARE_CREDENTIAL_RE = re.compile(r"(?<![\w/:@])[^\s:/@'\"]+:[^\s/@'\"]+@(?=[^\s@:/]+:\d+)")
+_HOST_PORT_CREDENTIAL_RE = re.compile(r"\b([A-Za-z0-9.-]+\.[A-Za-z]{2,}:\d{2,5}):[^\s:@/'\"]+:[^\s:@/'\"]+")
 _KEY_PARAM_RE = re.compile(r"(?i)\b((?:client)?key|token|api[_-]?key)=[^&\s'\"]+")
 
 
@@ -217,5 +235,8 @@ def redact_credentials(text: str) -> str:
     if not text:
         return text
     text = _URL_CREDENTIAL_RE.sub(lambda m: f"{m.group('scheme')}***:***@", text)
+    # The two scheme-less shapes the parser also accepts.
+    text = _BARE_CREDENTIAL_RE.sub("***:***@", text)
+    text = _HOST_PORT_CREDENTIAL_RE.sub(lambda m: f"{m.group(1)}:***:***", text)
     text = _KEY_PARAM_RE.sub(lambda m: f"{m.group(1)}=***", text)
     return text

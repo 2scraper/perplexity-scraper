@@ -27,6 +27,7 @@ import page_parser as pp
 import proxy_pool
 import puppeteer_scraper
 import scraper_api_client
+import scraper_api_engine
 import selenium_scraper
 
 try:
@@ -157,7 +158,7 @@ def _():
     for mod in (playwright_scraper, selenium_scraper, puppeteer_scraper):
         urls, skipped = mod._resolve_urls(mod.build_arg_parser().parse_args(["--url", "https://www.perplexity.ai/search?q=milk"]))
         assert urls == [], f"{mod.__name__}: a disallowed path must never be attempted"
-        assert skipped == 1
+        assert [s['reason'] for s in skipped] == ['robots_disallowed'], skipped
 
 
 @check("BOT_CHALLENGE_MARKERS matches the real, captured Cloudflare managed-challenge incident (2026-09-21), not a guess")
@@ -370,10 +371,10 @@ def _():
 
 @check("proxy_pool.redact_credentials strips login:password out of an arbitrary string")
 def _():
-    raw = "connect failed: ws://" + "myuser:mysecret@cb.2captcha.com:9222 (5 attempts)"
+    raw = "connect failed: ws://" + "fakeuser:mysecret@cb.2captcha.com:9222 (5 attempts)"
     redacted = proxy_pool.redact_credentials(raw)
     assert "mysecret" not in redacted
-    assert "myuser" not in redacted
+    assert "user" not in redacted
 
 
 # --------------------------------------------------------------------------- #
@@ -665,7 +666,7 @@ def _():
         args = mod.build_arg_parser().parse_args(["--discover", "top", "--max-results", "5"])
         assert args.discover == "top" and args.max_results == 5
         urls, skipped = mod._resolve_urls(mod.build_arg_parser().parse_args(["--url", "https://www.perplexity.ai/hub/blog/x"]))
-        assert urls == [] and skipped == 1, mod.__name__
+        assert urls == [] and [s['reason'] for s in skipped] == ['not_an_article'], mod.__name__
         with tempfile.TemporaryDirectory() as td:
             args = mod.build_arg_parser().parse_args(["--url", "https://www.perplexity.ai/hub/blog/x", "--out", str(Path(td) / "o.json")])
             assert asyncio_run_maybe(mod, args) == output_writer.EXIT_BAD_USAGE, mod.__name__
@@ -1260,6 +1261,127 @@ def _():
         assert rc == output_writer.EXIT_BAD_USAGE, (mod.__name__, rc)
     src = (ROOT / "selenium_scraper.py").read_text(encoding="utf-8")
     assert src.index("if args.scraper_api:") < src.index("_cdp_endpoint_has_credentials(args.cdp_endpoint):\n")
+
+
+# --------------------------------------------------------------------------- #
+# QA 2026-12-17 / 2026-12-20 fixes
+# --------------------------------------------------------------------------- #
+@check("a repeated article (same URL, or the same id under another slug) is fetched once and skipped as duplicate")
+def _():
+    with tempfile.TemporaryDirectory() as td:
+        f = Path(td) / "u.txt"
+        f.write_text("\n".join([
+            "https://www.perplexity.ai/discover/top/openai-unveils-dots-an-always-heYaECNnQuaM0AZ0QSWjaw",
+            "https://www.perplexity.ai/discover/top/openai-unveils-dots-an-always-heYaECNnQuaM0AZ0QSWjaw",
+            "https://www.perplexity.ai/page/ai-generated-images-tools-prom-VzUTuvQVSIqru3QGvPihlg",
+            "https://www.perplexity.ai/page/How-to-Generate-VzUTuvQVSIqru3QGvPihlg",
+            "https://example.com/x",
+        ]), encoding="utf-8")
+        args = playwright_scraper.build_arg_parser().parse_args(["--urls-file", str(f)])
+        urls, skipped = page_flow.resolve_urls(args)
+    assert len(urls) == 2, urls
+    assert [s["reason"] for s in skipped] == ["duplicate", "duplicate", "not_an_article"], skipped
+
+
+@check("rows are deduped by sku at write time, and the sidecar lists skipped and not-found URLs")
+def _():
+    args = playwright_scraper.build_arg_parser().parse_args(["--url", "https://www.perplexity.ai/page/x-VzUTuvQVSIqru3QGvPihlg"])
+    args._solve_budget = page_flow.SolveBudget(0)
+    args._skipped_urls = [{"url": "https://example.com/x", "reason": "not_an_article"}]
+    with tempfile.TemporaryDirectory() as td:
+        args.out = str(Path(td) / "o.json")
+        rc = page_flow.finish(args, products=[_mk_product("s1"), _mk_product("s1")], blocked=False, remote_api_error=False,
+                              engine_name="t", urls=["u1", "u2", "u3"], discover_topic=None, started_at=0.0,
+                              pages_completed=3, failed_pages=[], not_found=["u3"])
+        rows = json.loads(Path(args.out).read_text())
+        meta = json.loads(Path(args.out + ".meta.json").read_text())
+    assert rc == 0 and len(rows) == 1
+    assert meta["skipped_urls"][0]["reason"] == "not_an_article" and meta["not_found_urls"] == ["u3"], meta
+
+
+@check("a bad --out (missing folder, or a directory) is refused before anything is fetched")
+def _():
+    with tempfile.TemporaryDirectory() as td:
+        assert page_flow.out_path_problem(str(Path(td) / "nodir" / "x.json"))
+        assert page_flow.out_path_problem(td)
+        assert page_flow.out_path_problem(str(Path(td) / "ok.json")) is None
+        args = playwright_scraper.build_arg_parser().parse_args(
+            ["--url", "https://www.perplexity.ai/page/x-VzUTuvQVSIqru3QGvPihlg", "--out", str(Path(td) / "nodir" / "x.json")])
+        urls, skipped = page_flow.resolve_urls(args)
+        errors = []
+        assert page_flow.validate_common(args, urls=urls, skipped=skipped, print_err=errors.append) == output_writer.EXIT_BAD_USAGE
+        assert "does not exist" in errors[0]
+
+
+@check("Ctrl+C keeps the rows already read as partial (exit 6, stop_reason interrupted); with none read, exit 130 and no file")
+def _():
+    args = playwright_scraper.build_arg_parser().parse_args(["--discover", "top"])
+    args._solve_budget = page_flow.SolveBudget(0)
+    with tempfile.TemporaryDirectory() as td:
+        args.out = str(Path(td) / "o.json")
+        args._progress = None
+        assert page_flow.finish_interrupted(args) == 130 and not Path(args.out).exists()
+        args._progress = page_flow.Progress(engine_name="t", urls=["a", "b", "c"], discover_topic="top",
+                                            discovery=None, started_at=0.0, products=[_mk_product("s1")], completed=1)
+        assert page_flow.finish_interrupted(args) == output_writer.EXIT_PARTIAL
+        meta = json.loads(Path(args.out + ".meta.json").read_text())
+    assert meta["status"] == "partial" and meta["stop_reason"] == "interrupted", meta
+
+
+@check("a malformed proxy line never prints its password, and the scheme-less credential shapes are redacted")
+def _():
+    for line in ("user:FakeSecretPass@proxy.example.com", "proxy.example.com:8080:user:FakeSecretPass:x",
+                 "http://user:FakeSecretPass@proxy.example.com"):
+        try:
+            proxy_pool.parse_proxy_line(line)
+            raise AssertionError(f"{line!r} must not parse")
+        except proxy_pool.ProxyParseError as exc:
+            assert "FakeSecretPass" not in str(exc) and "user" not in str(exc), str(exc)
+    for text in ("failed via user:FakeSecretPass@proxy.example.com:8080", "failed via proxy.example.com:8080:user:FakeSecretPass"):
+        assert "FakeSecretPass" not in proxy_pool.redact_credentials(text), text
+
+
+@check("Fingerprint API: user agent read from userAgent.userAgent (live shape), tags sent as tags[]")
+def _():
+    import fingerprint_client
+    ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/152.0.0.0 Safari/537.36"
+    assert fingerprint_client.user_agent_from({"userAgent": {"userAgent": ua}, "navigator": {"userAgent": ua}}) == ua
+    assert fingerprint_client.user_agent_from({"navigator": {"userAgent": ua}}) == ua
+    assert fingerprint_client.user_agent_from({"id": 1}) is None
+    import unittest.mock as um
+    client = scraper_api_client.TwoCaptchaClient("fakekey", api_base="https://mock.example.test")
+    with um.patch.object(scraper_api_client.requests, "get") as get:
+        get.return_value.json.return_value = {}
+        client.random_fingerprint(tags="Windows, Chrome", country="us")
+        params = get.call_args.kwargs["params"]
+    assert params["tags[]"] == ["Windows", "Chrome"] and "tags" not in params, params
+
+
+@check("--scraper-api mode never advises --dump-html; browser engines still do")
+def _():
+    kw = dict(url="https://www.perplexity.ai/page/x-VzUTuvQVSIqru3QGvPihlg", http_status=200, html="",
+              api_status=0, article_json=None, api_error="timeout")
+    assert "--dump-html" in page_flow.decide(**kw).warnings[0]
+    assert "--dump-html" not in page_flow.decide(**kw, dump_hint=False).warnings[0]
+    assert scraper_api_engine.ScraperApiEngine.can_dump_html is False
+
+
+@check("diff_runs: a refused comparison exits 2, apart from --fail-on-change's 1")
+def _():
+    one, two = "https://www.perplexity.ai/page/one-abc", "https://www.perplexity.ai/page/two-abc"
+    import contextlib, io, sys as _sys
+    with tempfile.TemporaryDirectory() as td:
+        a = _diff_run(td, "a.json", [_mk_product("s1")], one)
+        b = _diff_run(td, "b.json", [_mk_product("s1")], two)
+        argv = _sys.argv
+        _sys.argv = ["diff_runs.py", "--fail-on-change", a, b]
+        try:
+            with contextlib.redirect_stderr(io.StringIO()):
+                rc = diff_runs.main()
+        finally:
+            _sys.argv = argv
+    assert rc == 2, rc
+
 
 
 def run() -> int:

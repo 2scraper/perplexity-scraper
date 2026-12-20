@@ -9,7 +9,24 @@ rather than being a silent violation of that.
 
 ## [Unreleased]
 
+> **Behaviour changes.** Ctrl+C mid-run now saves the articles already read
+> (exit 6, `stop_reason: interrupted`) or exits 130 when none were read; it
+> used to exit 1 ("crash") and drop everything. `diff_runs.py` exits 2, not
+> 1, when it refuses to compare two runs. A bad `--out` is a usage error
+> (exit 2) before the run, not a crash at the end.
+
 ### Fixed
+
+- **`--fingerprint` applied no user agent at all.** The user agent was read from `userAgent.value`, but the Fingerprint API returns it at `userAgent.userAgent` (and `navigator.userAgent`), so every engine ran with its own user agent (`HeadlessChrome/…` in headless mode) while the paid request still went out, and nothing was logged. The applied user agent is now logged, and a profile without one is a warning.
+- **`--fp-tags` with more than one tag always failed** (HTTP 400, `ERROR_FINGERPRINT_BAD_REQUEST`): tags were sent as `tags=Windows,Chrome`; the API takes one `tags[]` per tag.
+- **The same article listed twice was fetched twice** and written as two rows with one `sku`. Repeats (same URL, or the same id under another slug) are skipped before fetching, and rows are deduped by `sku` at write time.
+- **A bad `--out` lost every article at the end of the run** (`FileNotFoundError` / `IsADirectoryError`, exit 1). It is now checked before the run. A `--dump-html` file that cannot be written no longer discards the article it belongs to.
+- **A malformed proxy line printed its password** in the error (`unrecognised proxy format: 'user:pass@host'`). Login and password are masked; `redact_credentials` also masks the scheme-less `login:password@host:port` and `host:port:login:password` shapes.
+- **Ctrl+C dropped everything already read** and exited 1, which reads as a crash. See the behaviour change above.
+- `.meta.json` now lists `skipped_urls` (with reason) and `not_found_urls`, so a run fed 100 URLs shows which ones gave no row and why.
+- `diff_runs.py`: a refused comparison exited 1, the same code as `--fail-on-change` finding a change; it now exits 2.
+- `--scraper-api` mode no longer advises `--dump-html`, which saves nothing in that mode.
+- Puppeteer: pyppeteer's bundled Chromium (2018) no longer starts on current macOS ("Browser closed unexpectedly", exit 5). A locally installed Google Chrome is used when `PYPPETEER_EXECUTABLE_PATH` is not set, and a failed launch says how to fix it.
 
 - **A proxy's login is no longer printed in logs.** `ProxyEntry.masked()` showed a proxy as `login=***@host:port`, hiding the password but not the login, which for a 2Captcha proxy names the account. Logs that print the proxy in use, the canary's included, now show `***:***@host:port`. Seen 2026-12-02 in this family's public canary logs.
 

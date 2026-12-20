@@ -348,7 +348,8 @@ def main() -> int:
     try:
         return run(args)
     except KeyboardInterrupt:
-        return EXIT_CRASH
+        # Ctrl+C is not a crash: keep what was already read (partial, exit 6).
+        return page_flow.finish_interrupted(args)
 
 
 if __name__ == "__main__":

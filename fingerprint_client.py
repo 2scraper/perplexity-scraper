@@ -38,11 +38,25 @@ def fetch_fingerprint(
 
 
 def user_agent_from(fingerprint: dict) -> Optional[str]:
+    """The profile's user agent. The live API (2026-12-20) puts it at
+    `userAgent.userAgent`, with a copy at `navigator.userAgent`; reading
+    `userAgent.value` (the old guess) found nothing, so --fingerprint
+    silently applied no user agent at all. A profile without one is
+    reported, never passed over in silence."""
     ua = fingerprint.get("userAgent")
+    candidates = []
     if isinstance(ua, dict):
-        return ua.get("value")
-    if isinstance(ua, str):
-        return ua
+        candidates += [ua.get("userAgent"), ua.get("value")]
+    elif isinstance(ua, str):
+        candidates.append(ua)
+    navigator = fingerprint.get("navigator")
+    if isinstance(navigator, dict):
+        candidates.append(navigator.get("userAgent"))
+    for value in candidates:
+        if isinstance(value, str) and value.strip():
+            log.info("Fingerprint applied: user agent %s", value)
+            return value
+    log.warning("Fingerprint API profile carries no user agent — continuing without one.")
     return None
 
 
